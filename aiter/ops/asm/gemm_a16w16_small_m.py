@@ -21,6 +21,11 @@ _CO = os.path.join(
 _CO_LARGE_N = os.path.join(
     AITER_ASM_DIR, "gfx942", "gemm_a16w16_small_m", "gemm_a16w16_small_m_large_n.co"
 )
+_CO_N6288_M64 = os.path.join(
+    AITER_ASM_DIR, "gfx942", "gemm_a16w16_small_m", "gemm_a16w16_small_m_n6288_m64.co"
+)
+_N6288_M64 = "n6288_k7168_m64"
+_N6288_M64_SCRATCH_BYTES = 393 * (12 * 1024 + 8)
 
 _BY_NK = {
     (1024, 4096): ((1, 8, "n1024_k4096", 4, 640),),
@@ -45,6 +50,8 @@ _BY_K = {
 
 
 def select_kernel(m: int, n: int, k: int):
+    if (n, k) == (6288, 7168) and 49 <= m <= 64:
+        return _N6288_M64, 297, 512
     for lo, hi, name, rows, threads in _BY_NK.get((n, k), ()):
         if lo <= m <= hi:
             return name, (n + rows - 1) // rows, threads
@@ -70,6 +77,10 @@ class _TileArgs(ctypes.Structure):
         ("y", ctypes.c_void_p),
         ("m", ctypes.c_int32),
     ]
+
+
+class _ScratchArgs(ctypes.Structure):
+    _fields_ = _TileArgs._fields_ + [("scratch", ctypes.c_void_p)]
 
 
 def gemm_a16w16_small_m_supports(A, B, out=None) -> bool:
@@ -106,13 +117,19 @@ def gemm_a16w16_small_m(
         out = torch.empty(m, n, dtype=A.dtype, device=A.device)
     name, groups, threads = select_kernel(m, n, k)
     ptrs = (A.data_ptr(), B.data_ptr(), out.data_ptr())
-    args = _RowArgs(n, *ptrs) if name.startswith("k") else _TileArgs(*ptrs, m)
+    co = _CO_LARGE_N if n > 4096 else _CO
+    if name == _N6288_M64:
+        co = _CO_N6288_M64
+        scratch = torch.empty(
+            _N6288_M64_SCRATCH_BYTES, dtype=torch.uint8, device=A.device
+        )
+        args = _ScratchArgs(*ptrs, m, scratch.data_ptr())
+    else:
+        args = _RowArgs(n, *ptrs) if name.startswith("k") else _TileArgs(*ptrs, m)
     dev = A.device.index
     with device_guard(dev):
         launch_co(
-            get_function(
-                _CO_LARGE_N if n > 4096 else _CO, f"gemm_a16w16_small_m_{name}", dev
-            ),
+            get_function(co, f"gemm_a16w16_small_m_{name}", dev),
             (groups, 1, 1),
             (threads, 1, 1),
             args,

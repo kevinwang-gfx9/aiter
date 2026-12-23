@@ -81,7 +81,7 @@ def default_route(x, w):
 def test_bits():
     fails = cells = 0
     for n, k in SHAPES:
-        for m in range(1, 17):
+        for m in (*range(1, 17), *range(49, 65)):
             if select_kernel(m, n, k) is None:
                 continue
             cells += 1
