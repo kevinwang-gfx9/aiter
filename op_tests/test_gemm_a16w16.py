@@ -5,6 +5,7 @@ import argparse
 import os
 import random
 from functools import lru_cache
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -15,6 +16,7 @@ from aiter import dtypes, hipb_create_extension, hipb_mm
 from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.ops.asm import gemm_a16w16_decode as decode
 from aiter.ops.gemm_op_a16w16 import _SEMA_SHAPE, get_semaphore_workspace
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, perftest
@@ -822,6 +824,44 @@ def test_asm_last_tile_at_allocation_end():
                 )
 
 
+def test_decode_rows():
+    """gemm_a16w16_decode gives the bits of F.linear, or does not take the call."""
+    if get_gfx() != "gfx942":
+        return
+
+    def bits(t):
+        return t.view(torch.int16)
+
+    def other_order(x, w):
+        return linear(x.flip(1), w.flip(1))
+
+    linear = F.linear
+    for n, k in ((6144, 3072), (3072, 6144)):
+        w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda")
+        w[1, 7], w[2, 9], w[3] = float("-inf"), float("nan"), 0.0
+        rows = decode.gemm_a16w16_decode_load(w)
+        assert rows, f"{(n, k)}: no row count matches F.linear"
+        for m in rows:
+            x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+            wide = x * torch.exp2(torch.randint_like(x, -10, 11))
+            special = x.clone()
+            special[0, 3], special[-1, 5] = float("nan"), float("inf")
+            for name, a in (("normal", x), ("wide", wide), ("nan/inf", special)):
+                assert decode.gemm_a16w16_decode_supports(a, w), (m, n, k)
+                out = decode.gemm_a16w16_decode(a, w)
+                same = torch.equal(bits(out), bits(F.linear(a, w)))
+                assert same, f"{(m, n, k)} {name}: bits differ from F.linear"
+        assert not decode.gemm_a16w16_decode_supports(x[:7], w)
+        assert not decode.gemm_a16w16_decode_supports(x[:, :-16], w[:, :-16])
+        # A library that adds in another order must keep every row count.
+        with (
+            mock.patch.object(decode, "_loaded", {}),
+            mock.patch.object(decode.F, "linear", other_order),
+        ):
+            assert not decode.gemm_a16w16_decode_load(w)
+        aiter.logger.info(f"decode rows N={n} K={k}: M {rows} exact")
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of a16w16_gemm_test",
@@ -831,7 +871,7 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "decode"],
     default=["normal", "asm_4g"],
     help="""Select test to run.
     e.g.: -t normal asm_4g    # default
@@ -840,7 +880,8 @@ parser.add_argument(
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
-                          # an allocation with a 1-row last tile""",
+                          # an allocation with a 1-row last tile
+          or -t decode    # gemm_a16w16_decode against F.linear (gfx942)""",
 )
 parser.add_argument(
     "-d",
@@ -935,6 +976,8 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "decode":
+        test_decode_rows()
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)
