@@ -201,9 +201,10 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
 
     (w1, s1), (w2, s2) = weight(2 * inter_dim, hidden), weight(hidden, inter_dim)
     x = torch.randn(token, hidden, dtype=dtypes.bf16) / 4
+    x[3::16, 5] = 300  # the FP16 copy of the tokens cannot hold it
     gates, ids = torch.rand(token, total).topk(topk, -1)
-    ids[::8, 1] = ids[::8, 0]  # a token may list an expert twice
-    ids[1::8] = ids[1::8, :1]  # or in every slot
+    ids[::8, 1] = ids[::8, 0]  # a token may list an expert twice, or in every slot
+    ids[1::8] = ids[1::8, :1]
     if one_expert:
         ids[:] = total - 1
     expert_map = torch.full((total,), -1, dtype=torch.int32)
@@ -260,10 +261,13 @@ def main():
     check_moe_w4a16(384, 384, 256)
     check_moe_w4a16(3072, 48, 1024)
     check_moe_w4a16(384, 384, 8192, one_expert=True)
-    check_moe_w4a16(3072, 384, 3)
+    for token in (3, 4, 64, 1024, 4096):
+        check_moe_w4a16(3072, 384, token)
     for inter_dim, experts in ((384, 384), (768, 384), (3072, 48), (3072, 384)):
         for token in (3, 4, 16):
             check_moe_w4a16(inter_dim, experts, token, one_expert=True)
+    for token in (64, 1024):
+        check_moe_w4a16(3072, 384, token, one_expert=True)
     for model_dim, inter_dim in args.dim:
         check_dispatch(model_dim, inter_dim)
     df = pd.DataFrame(

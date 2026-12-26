@@ -107,33 +107,75 @@ def _layout_down_narrow(w: torch.Tensor, s: torch.Tensor):
     )
 
 
-def _layout_down_wide(w: torch.Tensor, s: torch.Tensor):
-    def split(t):
-        e, n, k = t.shape
-        t = t.reshape(e, n // 32, 4, 2, 4, k).permute(0, 3, 1, 2, 4, 5)
-        return t.reshape(e, n, k)
+def _split_rows(t: torch.Tensor) -> torch.Tensor:
+    e, n, k = t.shape
+    t = t.reshape(e, n // 32, 4, 2, 4, k).permute(0, 3, 1, 2, 4, 5)
+    return t.reshape(e, n, k)
 
-    return _layout_up(split(w), split(s))
+
+def _layout_down_wide(w: torch.Tensor, s: torch.Tensor):
+    return _layout_up(_split_rows(w), _split_rows(s))
+
+
+def _pack_codes_f16(w: torch.Tensor) -> torch.Tensor:
+    v = [w[..., i // 2] >> 4 if i % 2 else w[..., i // 2] & 15 for i in range(8)]
+    v = [t * ((t & 7) != 0) for t in v]
+    for i in (0, 1):
+        a, b, c, d = v[i], v[2 + i], v[4 + i], v[6 + i]
+        w[..., 2 * i] = (b & 7) | (c & 7) << 3 | (b >> 3) << 6 | (a & 1) << 7
+        hi = (a >> 1 & 1) | (c >> 3) << 1 | (d >> 1 & 1) << 2 | (a >> 2 & 1) << 3
+        hi |= (d & 1) << 4 | (a >> 3) << 5 | (d >> 2 & 1) << 6 | (d >> 3) << 7
+        w[..., 2 * i + 1] = hi
+    return w
+
+
+def _layout_up_f16(w: torch.Tensor, s: torch.Tensor):
+    e, n, k = w.shape[0], w.shape[1], w.shape[2] * 2
+    b, c = n // 32, k // 128
+    w = w.reshape(e, 2, b // 8, 8, 16, c, 2, 2, 2, 4, 2)
+    s = s.reshape(e, 2, b, 16, c, 4).permute(0, 2, 4, 3, 1, 5) - 114
+    return (
+        _pack_codes_f16(
+            w.permute(0, 2, 5, 3, 6, 9, 4, 7, 1, 8, 10).reshape(e, -1, 4).contiguous()
+        ),
+        (s[..., :2] | s[..., 2:] << 4).transpose(-1, -2),
+    )
+
+
+def _layout_down_f16(w: torch.Tensor, s: torch.Tensor):
+    return _layout_up_f16(_split_rows(w), _split_rows(s))
+
+
+def _use_f16(experts: int, inter: int) -> bool:
+    return experts == _EXPERTS and inter == 3072
 
 
 def moe_w4a16_prepare(
     w1: torch.Tensor, w2: torch.Tensor, w1_scale: torch.Tensor, w2_scale: torch.Tensor
 ) -> bool:
     pairs = ((w1, w1_scale), (w2, w2_scale))
+    f16 = _use_f16(w1.shape[0], w2.shape[2] * 2)
+    lo, hi = (114, 128) if f16 else (2, 252)
     scales = []
     for w, s in pairs:
         empty = [((t & 0x77) == 0).view(*s.shape[1:], 16).all(-1) for t in w]
         s = s.masked_fill(torch.stack(empty), 127)
-        if bool(((s < 2) | (s > 252)).any()):
+        if bool(((s < lo) | (s > hi)).any()):
             return False
         scales.append(s)
-    down = _layout_down_narrow if w2.shape[2] * 2 == 384 else _layout_down_wide
-    for (w, dst), s, layout in zip(pairs, scales, (_layout_up, down)):
+    if f16:
+        layouts = (_layout_up_f16, _layout_down_f16)
+    elif w2.shape[2] * 2 == 384:
+        layouts = (_layout_up, _layout_down_narrow)
+    else:
+        layouts = (_layout_up, _layout_down_wide)
+    for (w, dst), s, layout in zip(pairs, scales, layouts):
         for i in range(0, w.shape[0], 8):
             part = slice(i, i + 8)
             a, b = layout(w[part], s[part])
             w[part] = a.reshape(w[part].shape)
-            dst[part] = b.reshape(dst[part].shape)
+            size = b[0].numel()
+            dst.view(-1)[i * size : i * size + b.numel()] = b.reshape(-1)
     return True
 
 
@@ -160,6 +202,8 @@ def _launch(co: str, name: str, groups: int, threads: int, *args):
 _main = functools.partial(_launch, "moe_w4a16.co")
 _main_f32 = functools.partial(_launch, "moe_w4a16_f32.co")
 _aux = functools.partial(_launch, "moe_w4a16_aux.co")
+_main_f16 = functools.partial(_launch, "moe_w4a16_f16.co")
+_aux_f16 = functools.partial(_launch, "moe_w4a16_aux_f16.co")
 
 
 def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
@@ -197,7 +241,7 @@ def moe_w4a16(
     out: torch.Tensor | None = None,
     use_index_add: bool = False,
 ) -> torch.Tensor:
-    """MXFP4 experts on BF16 tokens, weights rewritten by `moe_w4a16_prepare`."""
+    """Weights as rewritten by `moe_w4a16_prepare`; `use_index_add` has no effect at 384 x 3072."""
     out = torch.empty_like(x) if out is None else out
     _check_operands(
         x, w1, w1_scale, w2, w2_scale, topk_weights, topk_ids, expert_map, out
@@ -213,7 +257,9 @@ def moe_w4a16(
     def buf(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=x.device)
 
-    direct = use_index_add and emap is None
+    f16 = _use_f16(w1.shape[0], inter)
+    use_index_add = use_index_add and not f16
+    direct = f16 or (use_index_add and emap is None)
     parts = buf(slots, hidden, dtype=torch.float32 if direct else x.dtype)
     blocks = 2 * _EXPERTS + 8 * (slots // kset.rows) + 64
     row_token = buf(slots + 144)
@@ -232,21 +278,49 @@ def moe_w4a16(
     spread = slots * w1.shape[0] >= _SPREAD_MIN_ROWS[inter] * _EXPERTS
     grid = (kset.groups, kset.threads)
     order = "_ix" if use_index_add else ""
+    wide = kset.name == "l" or (kset.name == "m" and spread)
+    if f16:
+        act, drop = buf(m, hidden, dtype=torch.float16), buf(m)
     with device_guard(x.device.index):
-        if kset.name == "l" or (kset.name == "m" and spread):
+        if wide:
             segs = 16 * ((slots + 65535) // 65536)
             seg = ((slots + segs - 1) // segs + 1023) // 1024 * 1024
             hist = buf((_EXPERTS + 1) * segs)
             tail = (segs, kset.rows // 16, kset.up, kset.down, 0)
             place = (ids, gates, emap, hist, *rows, m, segs, seg)
             _aux(f"count{order}", segs, 256, ids, emap, hist, m, segs, seg)
-            _aux("plan", 1, 512, hist, up, down, ends, *tail)
+            if f16 and kset.name == "m":
+                _aux_f16("plan2", 1, 512, hist, up, down, ends, *tail[:-1])
+            else:
+                _aux("plan", 1, 512, hist, up, down, ends, *tail)
             _aux(f"place{order}", segs, 256, *place)
+        elif f16 and m <= 4:
+            tail = (m, kset.rows, kset.up, kset.down)
+            args = (x, act, ids, gates, emap, *rows, up, down, ends, *tail)
+            _aux_f16("route_f16", 1 + (m + 3) // 4, 256, *args)
+        elif f16:
+            _aux_f16("to_f16", (m + 3) // 4, 256, x, act, drop, m)
+            tail = (m, kset.rows, kset.up, kset.down)
+            args = (drop, ids, gates, emap, *rows, up, down, ends, *tail)
+            _aux_f16("route2", 1, 1024, *args)
         else:
             name, threads = ("route_few", 256) if m <= 16 else ("route", 1024)
             tail = (m, kset.rows, kset.up, kset.down)
             args = (ids, gates, emap, *rows, up, down, ends, *tail)
             _aux(name + order, 1, threads, *args)
+        if f16:
+            if wide:
+                _aux_f16("to_f16", (m + 3) // 4, 256, x, act, drop, m)
+                tasks = up.shape[0]
+                _aux_f16("mark", (tasks + 3) // 4, 256, up, row_token, drop, ends)
+            name = f"up_i{inter}_{kset.name}"
+            args = (act, w1, w1_scale, up, row_token, mid, ends, x)
+            _main_f16(name, *grid, *args)
+            name = f"down_i{inter}_{kset.name}"
+            args = (mid, w2, w2_scale, down, row_gate, parts, ends[8:], 0)
+            _main_f16(name, *grid, *args)
+            _aux_f16("sum_f32", (7 * m + 1) // 2, 256, parts, slot_row, out, m)
+            return out
         name = f"up_i{inter}_{kset.name}"
         _main(name, *grid, x, w1, w1_scale, up, row_token, mid, ends, 0)
         name = f"down_i{inter}_{kset.name}"
