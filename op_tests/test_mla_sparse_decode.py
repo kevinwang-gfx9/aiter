@@ -109,6 +109,20 @@ def test_matches_reference(kernel, heads, queries, splits, extra_len):
 
 
 @needs_cuda
+@pytest.mark.parametrize(
+    ("heads", "queries", "splits"),
+    [(32, 1, 4), (32, 256, 1), (64, 1, 8), (64, 4, 4), (64, 16, 4), (64, 160, 4)],
+)
+def test_fp32_weights(heads, queries, splits):
+    args, main, extra = make_inputs(heads, queries, splits, 512)
+    ref = reference(args, main, extra)
+    old = (asm.mla_sparse_decode(**args).double() - ref).abs()
+    new = (asm.mla_sparse_decode(**args, fp32_weights=True).double() - ref).abs()
+    assert new.max() < 2**-7 * ref.abs().max()
+    assert new.mean() < old.mean()
+
+
+@needs_cuda
 def test_compiles():
     args, _, _ = make_inputs(16, 4, 4, 128)
     compiled = torch.compile(asm.mla_sparse_decode, fullgraph=True)
@@ -134,3 +148,7 @@ def test_rejects_unsupported_operands(name, change):
     args[name] = change(args[name])
     with pytest.raises(ValueError):
         asm.mla_sparse_decode(**args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

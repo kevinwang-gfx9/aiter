@@ -79,7 +79,13 @@ class _Kernel(NamedTuple):
     reduce: bool
 
 
-def _select(heads: int, queries: int, splits: int, rows_per_split: float) -> _Kernel:
+def _select(
+    heads: int,
+    queries: int,
+    splits: int,
+    rows_per_split: float,
+    fp32_weights: bool = False,
+) -> _Kernel:
     if heads <= 16:
         if splits == 1:
             return _Kernel("h16_l_out", 1, False)
@@ -91,7 +97,8 @@ def _select(heads: int, queries: int, splits: int, rows_per_split: float) -> _Ke
         name = "h32_l_out" if splits == 1 else "h32_l"
         return _Kernel(name, 2, splits > 1)
     full = load <= 16 or rows_per_split <= 32
-    if splits == 4 and full and rows_per_split < 2 * load**2:
+    few = full and rows_per_split < 2 * load**2
+    if splits == 4 and few and not fp32_weights:
         return _Kernel("h64_s4_out", 4, False)
     return _Kernel("h64_l_out" if splits == 1 else "h64_l", 4, splits > 1)
 
@@ -175,6 +182,7 @@ def _decode(
     cos_sin: torch.Tensor,
     scale: float,
     num_splits: int,
+    fp32_weights: bool,
 ) -> None:
     _check_operands(
         q,
@@ -189,7 +197,10 @@ def _decode(
     )
     queries, heads = q.shape[0], q.shape[1]
     rows = main_indices.numel() + extra_indices.numel()
-    kernel = _select(heads, queries, num_splits, rows / (queries * num_splits))
+    fp32_weights = fp32_weights and heads > 16 and extra_indices.numel() > 0
+    kernel = _select(
+        heads, queries, num_splits, rows / (queries * num_splits), fp32_weights
+    )
     blocks = (heads + 15) // 16
 
     def buf(*shape):
@@ -223,7 +234,8 @@ def _decode(
     grid = (blocks // kernel.head_blocks, queries, split_groups)
     dev = q.device.index
     with device_guard(dev):
-        co = "h16.co" if heads <= 16 else "h32.co"
+        co = "h32_fp32_weights.co" if fp32_weights else "h32.co"
+        co = "h16.co" if heads <= 16 else co
         _launch(co, kernel.name, grid, 512, args, dev)
         if kernel.reduce:
             args = _ReduceArgs(
@@ -254,6 +266,7 @@ def mla_sparse_decode(
     scale: float,
     num_splits: int,
     out: torch.Tensor | None = None,
+    fp32_weights: bool = False,
 ) -> torch.Tensor:
     """DeepSeek-V4 decode: FNUZ `main_cache`, OCP `extra_cache`, up to 2**18 rows."""
     out = torch.empty_like(q) if out is None else out
@@ -272,5 +285,6 @@ def mla_sparse_decode(
         cos_sin,
         scale,
         num_splits,
+        fp32_weights,
     )
     return out
